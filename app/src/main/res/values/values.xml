@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Fast MTG Scanner</string>
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101214</item>
+    </style>
+</resources>
