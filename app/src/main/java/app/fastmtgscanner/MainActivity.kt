@@ -66,7 +66,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.DateFormat
 import java.time.LocalDate
+import java.util.Date
 import java.util.concurrent.Executors
 
 private val Accent = Color(0xFF5FE0B7)
@@ -112,6 +114,8 @@ private fun ScannerScreen(store: CardStore) {
     val snackbar = remember { SnackbarHostState() }
     val prefs = remember { context.getSharedPreferences("ui", 0) }
     var lists by remember { mutableStateOf(store.lists()) }
+    var graveyard by remember { mutableStateOf(store.graveyard()) }
+    var showGraveyard by remember { mutableStateOf(false) }
     var active by remember { mutableStateOf(lists.find { it.id == prefs.getLong("list", 0) } ?: lists.last()) }
     var entries by remember { mutableStateOf(store.entries(active.id)) }
     var last by remember { mutableStateOf<Entry?>(null) }
@@ -122,6 +126,7 @@ private fun ScannerScreen(store: CardStore) {
     /** Reloads from the database and shows [id], or the newest list if it is gone. */
     fun show(id: Long) {
         lists = store.lists()
+        graveyard = store.graveyard()
         if (id != active.id) last = null
         active = lists.find { it.id == id } ?: lists.last()
         entries = store.entries(active.id)
@@ -135,19 +140,26 @@ private fun ScannerScreen(store: CardStore) {
 
     fun delete() {
         val list = active
-        val cards = entries
         store.delete(list.id)
         show(0)
+        if (list.total == 0) return
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
-            val r = snackbar.showSnackbar("Deleted ${list.name}", "Undo", duration = SnackbarDuration.Long)
-            if (r == SnackbarResult.ActionPerformed) { store.restore(list, cards); show(list.id) }
+            val r = snackbar.showSnackbar("${list.name} is in the graveyard", "Undo", duration = SnackbarDuration.Long)
+            if (r == SnackbarResult.ActionPerformed) { store.restore(list.id); show(list.id) }
         }
     }
 
     LaunchedEffect(Unit) {
         index = withContext(Dispatchers.Default) { CardIndex.load(context.assets.open("cards.bin")) }
     }
+
+    if (showGraveyard) Graveyard(
+        graveyard,
+        onRestore = { store.restore(it); show(it); showGraveyard = false },
+        onExile = { store.exile(it); show(active.id); if (graveyard.isEmpty()) showGraveyard = false },
+        onClose = { showGraveyard = false },
+    )
 
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().weight(1.2f).background(Color.Black)) {
@@ -182,6 +194,8 @@ private fun ScannerScreen(store: CardStore) {
                 onCreate = { show(store.create(it)) },
                 onRename = { store.rename(active.id, it); show(active.id) },
                 onDelete = { delete() },
+                buried = graveyard.size,
+                onGraveyard = { showGraveyard = true },
             )
             if (lists.any { it.total > 0 }) ExportButton(active, lists, store)
         }
@@ -256,11 +270,23 @@ private fun ExportButton(active: CardList, lists: List<CardList>, store: CardSto
 
     fun one() = store.entries(active.id)
 
+    /** False if the text is too large for Android's clipboard (about 1 MB). */
+    fun toClipboard(label: String, text: String): Boolean {
+        open = false
+        val fits = text.length < 400_000
+        if (fits) context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
+        else Toast.makeText(context, "Too long to copy, please use Share", Toast.LENGTH_LONG).show()
+        return fits
+    }
+
+    fun copyAll(what: String, text: String) {
+        if (toClipboard("All lists", text)) Toast.makeText(context, "$what copied", Toast.LENGTH_SHORT).show()
+    }
+
     /** Copies the decklist and hands it to a deck site in the default browser, if given. */
     fun copy(site: String? = null) {
-        open = false
         val text = Export.decklist(one())
-        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(active.name, text))
+        if (!toClipboard(active.name, text)) return
         val link = site?.let { Export.importLink(it, text) }
         Toast.makeText(
             context, if (site != null && link == null) "List too long for a link: paste it on the page" else "Decklist copied",
@@ -293,6 +319,8 @@ private fun ExportButton(active: CardList, lists: List<CardList>, store: CardSto
             if (lists.size > 1) {
                 if (active.total > 0) HorizontalDivider()
                 MenuTitle("All lists")
+                DropdownMenuItem({ Text("Copy decklists") }, { copyAll("Decklists", Export.sections(all(), Export::decklist)) })
+                DropdownMenuItem({ Text("Copy CSV with list names") }, { copyAll("CSV", Export.csvAll(all())) })
                 DropdownMenuItem({ Text("Share decklists") }, { share("All lists", ".txt", "text/plain", Export.sections(all(), Export::decklist)) })
                 DropdownMenuItem({ Text("Share decklists with languages") }, { share("All lists", "-lang.txt", "text/plain", Export.sections(all(), Export::withLanguage)) })
                 DropdownMenuItem({ Text("Share CSV with list names") }, { share("All lists", ".csv", "text/csv", Export.csvAll(all())) })
@@ -309,11 +337,49 @@ private fun MenuTitle(text: String) = Text(
 
 private fun cards(n: Int) = if (n == 1) "1 card" else "$n cards"
 
+/** Deleted lists. They stay here until the user exiles them. */
+@Composable
+private fun Graveyard(lists: List<CardList>, onRestore: (Long) -> Unit, onExile: (Long) -> Unit, onClose: () -> Unit) {
+    var exiling by remember { mutableStateOf<CardList?>(null) }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Graveyard") },
+        text = {
+            LazyColumn {
+                items(lists, key = { it.id }) { l ->
+                    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                        Text(l.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(l.deleted ?: 0))
+                        Text("${cards(l.total)}, deleted $date", fontSize = 13.sp)
+                        Row {
+                            TextButton({ onRestore(l.id) }) { Text("Restore") }
+                            TextButton({ exiling = l }) { Text("Exile", color = MaterialTheme.colorScheme.error) }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClose) { Text("Close") } },
+    )
+    exiling?.let { l ->
+        AlertDialog(
+            onDismissRequest = { exiling = null },
+            title = { Text("Exile ${l.name}?") },
+            text = { Text("The list with ${cards(l.total)} is deleted for good. This can't be undone.") },
+            confirmButton = {
+                TextButton({ exiling = null; onExile(l.id) }) { Text("Exile", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton({ exiling = null }) { Text("Cancel") } },
+        )
+    }
+}
+
 /** Shows the current list; tapping it switches lists and offers new, rename and delete. */
 @Composable
 private fun ListPicker(
     lists: List<CardList>, active: CardList, modifier: Modifier,
     onPick: (Long) -> Unit, onCreate: (String) -> Unit, onRename: (String) -> Unit, onDelete: () -> Unit,
+    buried: Int, onGraveyard: () -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf<Boolean?>(null) } // true: new list, false: rename
@@ -333,6 +399,9 @@ private fun ListPicker(
             DropdownMenuItem({ Text("New list") }, { open = false; naming = true })
             DropdownMenuItem({ Text("Rename this list") }, { open = false; naming = false })
             DropdownMenuItem({ Text("Delete this list") }, { open = false; onDelete() })
+            if (buried > 0) DropdownMenuItem(
+                { Text("Graveyard") }, { open = false; onGraveyard() }, trailingIcon = { Text("$buried", color = Color.Gray) },
+            )
             HorizontalDivider()
             val context = LocalContext.current
             val version = remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName }

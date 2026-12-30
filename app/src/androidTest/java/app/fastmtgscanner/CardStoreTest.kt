@@ -31,7 +31,23 @@ class CardStoreTest {
         }
     }
 
-    @Test fun listsAreSeparateAndRestorable() = CardStore(context, file).use { s ->
+    @Test fun upgradeFromVersion2KeepsLists() {
+        context.openOrCreateDatabase(file, 0, null).use { db ->
+            db.execSQL("CREATE TABLE lists(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE entries(list INTEGER NOT NULL, name TEXT NOT NULL, lang TEXT NOT NULL, " +
+                "count INTEGER NOT NULL, changed INTEGER NOT NULL, PRIMARY KEY(list, name, lang))")
+            db.execSQL("INSERT INTO lists VALUES(1, 'My cards'), (3, 'venom')")
+            db.execSQL("INSERT INTO entries VALUES(1, 'Bite Down', 'en', 3, 1), (3, 'Scale Up', 'en', 2, 2)")
+            db.version = 2
+        }
+        CardStore(context, file).use { s ->
+            assertEquals(listOf(CardList(1, "My cards", 3), CardList(3, "venom", 2)), s.lists())
+            assertEquals(emptyList<CardList>(), s.graveyard())
+            assertEquals(listOf(Entry("Scale Up", "en", 2)), s.entries(3))
+        }
+    }
+
+    @Test fun graveyardKeepsListsUntilExiled() = CardStore(context, file).use { s ->
         val a = s.lists().single().id
         val b = s.create("Doctor's deck")
         s.change(a, "Island", "en", 1, true)
@@ -43,14 +59,24 @@ class CardStoreTest {
         val list = s.lists()[1]
         val cards = s.entries(b)
         assertEquals(listOf("Swamp", "Island"), cards.map { it.name })
-        s.delete(b)
-        assertEquals(1, s.lists().size)
-        s.restore(list, cards)
+
+        s.delete(b, now = 50)
+        assertEquals(listOf(a), s.lists().map { it.id })
+        assertEquals(listOf(list.copy(deleted = 50)), s.graveyard())
+        s.restore(b)
         assertEquals(list, s.lists()[1])
         assertEquals(cards, s.entries(b))
-        s.change(b, "Swamp", "de", -1, false)
-        assertEquals(listOf("Island"), s.entries(b).map { it.name })
-        s.delete(a); s.delete(b)
-        assertEquals(0, s.lists().single().total)
+        assertEquals(0, s.graveyard().size)
+
+        s.exile(b)
+        assertEquals("only lists in the graveyard can be exiled", cards, s.entries(b))
+        s.delete(a, now = 60); s.delete(b, now = 70)
+        assertEquals(listOf(b, a), s.graveyard().map { it.id })
+        assertEquals("a fresh list remains", 0, s.lists().single().total)
+        s.exile(b)
+        assertEquals(listOf(a), s.graveyard().map { it.id })
+        assertEquals(0, s.entries(b).size)
+        s.delete(s.lists().single().id)
+        assertEquals("empty lists are not kept", 1, s.graveyard().size)
     }
 }

@@ -7,7 +7,8 @@ phone one after another; they are counted automatically, without pressing anythi
 - Reads cards in English, German, French, Italian, Spanish, Portuguese, Japanese, Chinese and Korean,
   and newer Russian ones. Lists use English names and keep the language of each card
 - Cards may lie in any direction
-- Several lists; send them to Moxfield or Archidekt, or export text and CSV
+- Several lists; send them to Moxfield or Archidekt, copy or share them as text and CSV
+- Deleted lists wait in the graveyard until you restore or exile them
 
 ## Install
 
